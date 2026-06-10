@@ -1,4 +1,5 @@
 import os
+from urllib.parse import parse_qs, urlparse
 import streamlit as st
 
 import warnings
@@ -6,13 +7,40 @@ warnings.filterwarnings("ignore")
 
 from youtube_transcript_api import YouTubeTranscriptApi
 from langchain_core.documents import Document
-import re
 
-def extract_video_id(url: str):
-    pattern = r"(?:v=|\/)([0-9A-Za-z_-]{11})"
-    match = re.search(pattern, url)
-    return match.group(1) if match else url
+def extract_video_id(url: str) -> str:
+    """
+    Extracts the video ID from different YouTube URL formats.
 
+    Supported:
+    - https://www.youtube.com/watch?v=VIDEO_ID
+    - https://youtu.be/VIDEO_ID
+    - https://www.youtube.com/shorts/VIDEO_ID
+    - https://www.youtube.com/live/VIDEO_ID
+    - VIDEO_ID
+    """
+
+    parsed = urlparse(url)
+
+    # youtu.be/<video_id>
+    if parsed.netloc == "youtu.be":
+        return parsed.path.lstrip("/")
+
+    # youtube.com/watch?v=<video_id>
+    if parsed.path == "/watch":
+        return parse_qs(parsed.query).get("v", [""])[0]
+
+    # youtube.com/shorts/<video_id>
+    if parsed.path.startswith("/shorts/"):
+        return parsed.path.split("/")[2]
+
+    # youtube.com/live/<video_id>
+    if parsed.path.startswith("/live/"):
+        return parsed.path.split("/")[2]
+
+    # If only the video ID is provided
+    return url
+    
 def load_transcript_with_timestamps(url: str):
     video_id = extract_video_id(url)
 
@@ -21,14 +49,48 @@ def load_transcript_with_timestamps(url: str):
 
     docs = []
 
-    for chunk in transcript:
+    current_text = ""
+    start_time = None
+    end_time = None
+
+    CHUNK_SIZE = 1000
+
+    for segment in transcript:
+
+        if start_time is None:
+            start_time = segment.start
+
+        current_text += segment.text + " "
+        end_time = segment.start + segment.duration
+
+        if len(current_text) >= CHUNK_SIZE:
+
+            docs.append(
+                Document(
+                    page_content=current_text.strip(),
+                    metadata={
+                        "source": video_id,
+                        "start": start_time,
+                        "end": end_time,
+                    },
+                )
+            )
+
+            current_text = ""
+            start_time = None
+            end_time = None
+
+    # Remaining text
+    if current_text:
+
         docs.append(
             Document(
-                page_content=chunk.text,
+                page_content=current_text.strip(),
                 metadata={
-                    "start": chunk.start,
-                    "source": video_id
-                }
+                    "source": video_id,
+                    "start": start_time,
+                    "end": end_time,
+                },
             )
         )
 
@@ -82,6 +144,29 @@ if "video_processed" not in st.session_state:
 if "chat_history" not in st.session_state:
     st.session_state.chat_history = []
 # -----------------------------
+# Sidebar
+# -----------------------------
+
+with st.sidebar:
+
+    st.header("Options")
+
+    if st.button("🗑️ New Chat"):
+
+        st.session_state.chat_history = []
+        st.session_state.retriever = None
+        st.session_state.rag_chain = None
+        st.session_state.video_processed = False
+
+        st.rerun()
+    
+    k = st.sidebar.slider(
+    "Number of Retrieved Chunks",
+    min_value=2,
+    max_value=8,
+    value=4
+    )
+# -----------------------------
 # Cache Embedding Model
 # -----------------------------
 
@@ -128,13 +213,7 @@ if process:
 
         st.success("Transcript Loaded!")
 
-        # Split Text
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000,
-            chunk_overlap=200
-        )
-
-        chunks = splitter.split_documents(docs)
+        chunks = docs
 
         st.success(f"Created {len(chunks)} chunks")
 
@@ -157,7 +236,7 @@ if process:
 
         # Retriever
         retriever = vector_store.as_retriever(
-            search_kwargs={"k": 4}
+            search_kwargs={"k": k}
         )
 
         st.session_state.retriever = retriever
@@ -167,32 +246,36 @@ if process:
         # Groq Model
         model = ChatGroq(
             model="llama-3.1-8b-instant",
-            api_key=os.getenv("GROQ_API_KEY")
+            api_key=os.getenv("GROQ_API_KEY"),
+            temperature=0.2
         )
 
         st.success("Model Loaded!")
 
         # Prompt Template
-        prompt = ChatPromptTemplate.from_template(
-            """
-                You are a helpful AI assistant.
+        prompt = ChatPromptTemplate.from_template("""
+        You are an expert AI tutor.
 
-                Answer ONLY from the provided context.
+        Use the provided context to answer the user's question.
 
-                If the answer is not present in the context, say:
+        Do NOT copy the transcript verbatim.
 
-                "I could not find that information in the video."
+        Instead:
+        - Explain the concepts clearly.
+        - Summarize information where appropriate.
+        - Combine information from multiple context chunks if needed.
+        - Use your own words while staying faithful to the provided context.
+        - If the context does not contain the answer, say:
+        "I could not find this information in the video."
 
-                Context:
-                {context}
+        Context:
+        {context}
 
-                Question:
-                {question}
+        Question:
+        {question}
 
-                Answer:
-            """
-        )
-
+        Helpful Answer:
+        """)
         # Output Parser
         parser = StrOutputParser()
 
@@ -244,18 +327,47 @@ if st.session_state.video_processed:
                 question
             )
         
-        st.chat_message("assistant").write(response)
+        st.chat_message("assistant").markdown(response)
 
-        with st.expander("View Sources"):
+        with st.expander("📚 View Sources"):
+
             docs = st.session_state.retriever.invoke(question)
+
             for i, doc in enumerate(docs):
-                start = doc.metadata.get("start", 0)
-                minutes = int(start) // 60
-                seconds = int(start) % 60
-                timestamp = f"{minutes:02d}:{seconds:02d}"
-                
-                st.markdown(f"**Chunk {i+1} — ⏱️ {timestamp}**")
+
+                start = int(doc.metadata.get("start", 0))
+                end = int(doc.metadata.get("end", start))
+
+                video_id = doc.metadata.get("source", "")
+
+                # Convert start time
+                start_minutes = start // 60
+                start_seconds = start % 60
+
+                # Convert end time
+                end_minutes = end // 60
+                end_seconds = end % 60
+
+                timestamp = (
+                    f"{start_minutes:02d}:{start_seconds:02d}"
+                    f" - "
+                    f"{end_minutes:02d}:{end_seconds:02d}"
+                )
+
+                youtube_link = (
+                    f"https://www.youtube.com/watch?v={video_id}&t={start}s"
+                )
+
+                st.markdown(
+                    f"### Source {i+1}"
+                )
+
+                st.markdown(
+                    f"**⏱️ Time:** [{timestamp}]({youtube_link})"
+                )
+
                 st.write(doc.page_content)
+
                 st.divider()
                 
         st.session_state.chat_history.append({"role": "user", "content": question})
