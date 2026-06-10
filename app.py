@@ -1,9 +1,42 @@
 import os
 import streamlit as st
 
+import warnings
+warnings.filterwarnings("ignore") 
+
+from youtube_transcript_api import YouTubeTranscriptApi
+from langchain_core.documents import Document
+import re
+
+def extract_video_id(url: str):
+    pattern = r"(?:v=|\/)([0-9A-Za-z_-]{11})"
+    match = re.search(pattern, url)
+    return match.group(1) if match else url
+
+def load_transcript_with_timestamps(url: str):
+    video_id = extract_video_id(url)
+
+    api = YouTubeTranscriptApi()
+    transcript = api.fetch(video_id)
+
+    docs = []
+
+    for chunk in transcript:
+        docs.append(
+            Document(
+                page_content=chunk.text,
+                metadata={
+                    "start": chunk.start,
+                    "source": video_id
+                }
+            )
+        )
+
+    return docs
+
+
 from dotenv import load_dotenv
 
-from langchain_community.document_loaders import YoutubeLoader
 from langchain_community.vectorstores import FAISS
 
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -46,6 +79,8 @@ if "rag_chain" not in st.session_state:
 if "video_processed" not in st.session_state:
     st.session_state.video_processed = False
 
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
 # -----------------------------
 # Cache Embedding Model
 # -----------------------------
@@ -89,13 +124,7 @@ if process:
 
         # Load Transcript
         with st.spinner("Loading transcript..."):
-
-            loader = YoutubeLoader.from_youtube_url(
-                url,
-                add_video_info=False
-            )
-
-            docs = loader.load()
+            docs = load_transcript_with_timestamps(url)
 
         st.success("Transcript Loaded!")
 
@@ -146,22 +175,22 @@ if process:
         # Prompt Template
         prompt = ChatPromptTemplate.from_template(
             """
-You are a helpful AI assistant.
+                You are a helpful AI assistant.
 
-Answer ONLY from the provided context.
+                Answer ONLY from the provided context.
 
-If the answer is not present in the context, say:
+                If the answer is not present in the context, say:
 
-"I could not find that information in the video."
+                "I could not find that information in the video."
 
-Context:
-{context}
+                Context:
+                {context}
 
-Question:
-{question}
+                Question:
+                {question}
 
-Answer:
-"""
+                Answer:
+            """
         )
 
         # Output Parser
@@ -197,17 +226,37 @@ if st.session_state.video_processed:
 
     st.subheader("Ask Questions")
 
-    question = st.text_input(
+    # display chat history properly
+    for msg in st.session_state.chat_history:
+        st.chat_message(msg["role"]).write(msg["content"])
+
+    question = st.chat_input(
         "Ask a question about the video"
     )
 
     if question:
+
+        st.chat_message("user").write(question)
 
         with st.spinner("Generating answer..."):
 
             response = st.session_state.rag_chain.invoke(
                 question
             )
+        
+        st.chat_message("assistant").write(response)
 
-        st.write("### Answer")
-        st.write(response)
+        with st.expander("View Sources"):
+            docs = st.session_state.retriever.invoke(question)
+            for i, doc in enumerate(docs):
+                start = doc.metadata.get("start", 0)
+                minutes = int(start) // 60
+                seconds = int(start) % 60
+                timestamp = f"{minutes:02d}:{seconds:02d}"
+                
+                st.markdown(f"**Chunk {i+1} — ⏱️ {timestamp}**")
+                st.write(doc.page_content)
+                st.divider()
+                
+        st.session_state.chat_history.append({"role": "user", "content": question})
+        st.session_state.chat_history.append({"role": "assistant", "content": response})
